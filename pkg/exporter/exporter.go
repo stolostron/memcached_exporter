@@ -36,10 +36,11 @@ var errKeyNotFound = errors.New("key not found")
 
 // Exporter collects metrics from a memcached server.
 type Exporter struct {
-	address   string
-	timeout   time.Duration
-	logger    *slog.Logger
-	tlsConfig *tls.Config
+	address    string
+	timeout    time.Duration
+	logger     *slog.Logger
+	tlsConfig  *tls.Config
+	enableSlab bool
 
 	up                       *prometheus.Desc
 	uptime                   *prometheus.Desc
@@ -79,6 +80,13 @@ type Exporter struct {
 	lruCrawlerMovesToWarm    *prometheus.Desc
 	lruCrawlerMovesWithinLru *prometheus.Desc
 	directReclaims           *prometheus.Desc
+	getExpired               *prometheus.Desc
+	getFlushed               *prometheus.Desc
+	evictedActive            *prometheus.Desc
+	evictedUnfetched         *prometheus.Desc
+	expiredUnfetched         *prometheus.Desc
+	slabsMoved               *prometheus.Desc
+	slabReassignRunning      *prometheus.Desc
 	malloced                 *prometheus.Desc
 	itemsNumber              *prometheus.Desc
 	itemsAge                 *prometheus.Desc
@@ -129,16 +137,34 @@ type Exporter struct {
 	extstoreBytesLimit       *prometheus.Desc
 	extstoreBytesFragmented  *prometheus.Desc
 	extstoreIOQueueDepth     *prometheus.Desc
+	extstoreGets             *prometheus.Desc
+	extstoreGetsAborted      *prometheus.Desc
+	extstoreRecaches         *prometheus.Desc
 	acceptingConnections     *prometheus.Desc
+	proxyConnRequests        *prometheus.Desc
+	proxyConnErrors          *prometheus.Desc
+	proxyConnOOM             *prometheus.Desc
+	proxyReqActive           *prometheus.Desc
+	proxyConfigReloads       *prometheus.Desc
+	proxyConfigReloadFails   *prometheus.Desc
+	proxyConfigCronRuns      *prometheus.Desc
+	proxyConfigCronFails     *prometheus.Desc
+	proxyBackendTotal        *prometheus.Desc
+	proxyBackendMarkedBad    *prometheus.Desc
+	proxyBackendFailed       *prometheus.Desc
+	proxyRequestFailedDepth  *prometheus.Desc
+	roundRobinFallback       *prometheus.Desc
+	unexpectedNapiIDs        *prometheus.Desc
 }
 
 // New returns an initialized exporter.
-func New(server string, timeout time.Duration, logger *slog.Logger, tlsConfig *tls.Config) *Exporter {
+func New(server string, timeout time.Duration, logger *slog.Logger, tlsConfig *tls.Config, enableSlab bool) *Exporter {
 	return &Exporter{
-		address:   server,
-		timeout:   timeout,
-		logger:    logger,
-		tlsConfig: tlsConfig,
+		address:    server,
+		timeout:    timeout,
+		logger:     logger,
+		tlsConfig:  tlsConfig,
+		enableSlab: enableSlab,
 		up: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "up"),
 			"Could the memcached server be reached.",
@@ -280,6 +306,48 @@ func New(server string, timeout time.Duration, logger *slog.Logger, tlsConfig *t
 		directReclaims: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "direct_reclaims_total"),
 			"Times worker threads had to directly reclaim or evict items.",
+			nil,
+			nil,
+		),
+		getExpired: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "get_expired_total"),
+			"Total number of get requests for items that had expired.",
+			nil,
+			nil,
+		),
+		getFlushed: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "get_flushed_total"),
+			"Total number of get requests for items flushed by flush_all.",
+			nil,
+			nil,
+		),
+		evictedActive: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "items_evicted_active_total"),
+			"Total number of items evicted while still active (fetched recently).",
+			nil,
+			nil,
+		),
+		evictedUnfetched: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "items_evicted_unfetched_total"),
+			"Total number of items evicted that were never fetched.",
+			nil,
+			nil,
+		),
+		expiredUnfetched: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "items_expired_unfetched_total"),
+			"Total number of items expired that were never fetched.",
+			nil,
+			nil,
+		),
+		slabsMoved: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "slabs_moved_total"),
+			"Total number of slab pages moved by the slab rebalancer.",
+			nil,
+			nil,
+		),
+		slabReassignRunning: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "slab_reassign_running"),
+			"Whether the slab rebalancer is running (1) or not (0).",
 			nil,
 			nil,
 		),
@@ -667,11 +735,99 @@ func New(server string, timeout time.Duration, logger *slog.Logger, tlsConfig *t
 			nil,
 			nil,
 		),
+		extstoreGets: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "get_extstore_total"),
+			"Total number of get requests served from extstore.",
+			nil,
+			nil,
+		),
+		extstoreGetsAborted: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "get_aborted_extstore_total"),
+			"Total number of get requests to extstore that were aborted.",
+			nil,
+			nil,
+		),
+		extstoreRecaches: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "recache_from_extstore_total"),
+			"Total number of items recached from extstore into memory.",
+			nil,
+			nil,
+		),
 		acceptingConnections: prometheus.NewDesc(
 			prometheus.BuildFQName(Namespace, "", "accepting_connections"),
 			"The Memcached server is currently accepting new connections.",
 			nil,
 			nil,
+		),
+		proxyConnRequests: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_conn_requests_total"),
+			"Total number of times the proxy opened a backend connection.",
+			nil, nil,
+		),
+		proxyConnErrors: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_conn_errors_total"),
+			"Total number of backend connection errors in proxy mode.",
+			nil, nil,
+		),
+		proxyConnOOM: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_conn_oom_total"),
+			"Total number of times the proxy ran out of memory allocating a connection.",
+			nil, nil,
+		),
+		proxyReqActive: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_req_active"),
+			"Number of in-flight requests currently forwarded by the proxy.",
+			nil, nil,
+		),
+		proxyConfigReloads: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_config_reloads_total"),
+			"Total attempts to reload the proxy configuration.",
+			nil, nil,
+		),
+		proxyConfigReloadFails: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_config_reload_fails_total"),
+			"Total failed attempts to reload the proxy configuration.",
+			nil, nil,
+		),
+		proxyConfigCronRuns: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_config_cron_runs_total"),
+			"Total times the proxy’s Lua cron hooks have run.",
+			nil, nil,
+		),
+		proxyConfigCronFails: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_config_cron_fails_total"),
+			"Total errors from the proxy’s Lua cron hooks.",
+			nil, nil,
+		),
+		proxyBackendTotal: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_backend_total"),
+			"Number of backend servers configured in proxy mode.",
+			nil, nil,
+		),
+		proxyBackendMarkedBad: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_backend_marked_bad_total"),
+			"Total times a backend was marked unhealthy by the proxy.",
+			nil, nil,
+		),
+		proxyBackendFailed: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_backend_failed"),
+			"Number of backends currently in a failed state.",
+			nil, nil,
+		),
+		proxyRequestFailedDepth: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "proxy_request_failed_depth_total"),
+			"Total requests dropped due to backend depth limits.",
+			nil, nil,
+		),
+		roundRobinFallback: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "round_robin_fallback_total"),
+			"Total times the proxy fell back to round-robin routing.",
+			nil, nil,
+		),
+		unexpectedNapiIDs: prometheus.NewDesc(
+			prometheus.BuildFQName(Namespace, "", "unexpected_napi_ids_total"),
+			"Total unexpected internal event-loop IDs seen by the proxy.",
+			nil, nil,
 		),
 	}
 }
@@ -712,43 +868,19 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- e.lruWarmMaxAgeFactor
 	ch <- e.lruCrawlerStarts
 	ch <- e.directReclaims
+	ch <- e.getExpired
+	ch <- e.getFlushed
+	ch <- e.evictedActive
+	ch <- e.evictedUnfetched
+	ch <- e.expiredUnfetched
+	ch <- e.slabsMoved
+	ch <- e.slabReassignRunning
 	ch <- e.lruCrawlerReclaimed
 	ch <- e.lruCrawlerItemsChecked
 	ch <- e.lruCrawlerMovesToCold
 	ch <- e.lruCrawlerMovesToWarm
 	ch <- e.lruCrawlerMovesWithinLru
-	ch <- e.itemsLruHits
 	ch <- e.malloced
-	ch <- e.itemsNumber
-	ch <- e.itemsAge
-	ch <- e.itemsCrawlerReclaimed
-	ch <- e.itemsEvicted
-	ch <- e.itemsEvictedNonzero
-	ch <- e.itemsEvictedTime
-	ch <- e.itemsEvictedUnfetched
-	ch <- e.itemsExpiredUnfetched
-	ch <- e.itemsOutofmemory
-	ch <- e.itemsReclaimed
-	ch <- e.itemsTailrepairs
-	ch <- e.itemsExpiredUnfetched
-	ch <- e.itemsMovesToCold
-	ch <- e.itemsMovesToWarm
-	ch <- e.itemsMovesWithinLru
-	ch <- e.itemsHot
-	ch <- e.itemsWarm
-	ch <- e.itemsCold
-	ch <- e.itemsTemporary
-	ch <- e.itemsAgeOldestHot
-	ch <- e.itemsAgeOldestWarm
-	ch <- e.slabsChunkSize
-	ch <- e.slabsChunksPerPage
-	ch <- e.slabsCurrentPages
-	ch <- e.slabsCurrentChunks
-	ch <- e.slabsChunksUsed
-	ch <- e.slabsChunksFree
-	ch <- e.slabsChunksFreeEnd
-	ch <- e.slabsMemRequested
-	ch <- e.slabsCommands
 	ch <- e.extstoreCompactLost
 	ch <- e.extstoreCompactRescues
 	ch <- e.extstoreCompactSkipped
@@ -768,7 +900,58 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- e.extstoreBytesFragmented
 	ch <- e.extstoreBytesLimit
 	ch <- e.extstoreIOQueueDepth
+	ch <- e.extstoreGets
+	ch <- e.extstoreGetsAborted
+	ch <- e.extstoreRecaches
 	ch <- e.acceptingConnections
+	ch <- e.proxyConnRequests
+	ch <- e.proxyConnErrors
+	ch <- e.proxyConnOOM
+	ch <- e.proxyReqActive
+	ch <- e.proxyConfigReloads
+	ch <- e.proxyConfigReloadFails
+	ch <- e.proxyConfigCronRuns
+	ch <- e.proxyConfigCronFails
+	ch <- e.proxyBackendTotal
+	ch <- e.proxyBackendMarkedBad
+	ch <- e.proxyBackendFailed
+	ch <- e.proxyRequestFailedDepth
+	ch <- e.roundRobinFallback
+	ch <- e.unexpectedNapiIDs
+
+	// Only emit slab metric descriptors if their collection is enabled.
+	if e.enableSlab {
+		ch <- e.itemsLruHits
+		ch <- e.itemsNumber
+		ch <- e.itemsAge
+		ch <- e.itemsCrawlerReclaimed
+		ch <- e.itemsEvicted
+		ch <- e.itemsEvictedNonzero
+		ch <- e.itemsEvictedTime
+		ch <- e.itemsEvictedUnfetched
+		ch <- e.itemsExpiredUnfetched
+		ch <- e.itemsOutofmemory
+		ch <- e.itemsReclaimed
+		ch <- e.itemsTailrepairs
+		ch <- e.itemsMovesToCold
+		ch <- e.itemsMovesToWarm
+		ch <- e.itemsMovesWithinLru
+		ch <- e.itemsHot
+		ch <- e.itemsWarm
+		ch <- e.itemsCold
+		ch <- e.itemsTemporary
+		ch <- e.itemsAgeOldestHot
+		ch <- e.itemsAgeOldestWarm
+		ch <- e.slabsChunkSize
+		ch <- e.slabsChunksPerPage
+		ch <- e.slabsCurrentPages
+		ch <- e.slabsCurrentChunks
+		ch <- e.slabsChunksUsed
+		ch <- e.slabsChunksFree
+		ch <- e.slabsChunksFreeEnd
+		ch <- e.slabsMemRequested
+		ch <- e.slabsCommands
+	}
 }
 
 // Collect fetches the statistics from the configured memcached server, and
@@ -895,6 +1078,33 @@ func (e *Exporter) parseStats(ch chan<- prometheus.Metric, stats map[net.Addr]me
 				e.parseAndNewMetric(ch, e.extstoreBytesFragmented, prometheus.GaugeValue, s, "extstore_bytes_fragmented"),
 				e.parseAndNewMetric(ch, e.extstoreBytesLimit, prometheus.GaugeValue, s, "extstore_limit_maxbytes"),
 				e.parseAndNewMetric(ch, e.extstoreIOQueueDepth, prometheus.GaugeValue, s, "extstore_io_queue"),
+				e.parseAndNewMetric(ch, e.extstoreGets, prometheus.CounterValue, s, "get_extstore"),
+				e.parseAndNewMetric(ch, e.extstoreGetsAborted, prometheus.CounterValue, s, "get_aborted_extstore"),
+				e.parseAndNewMetric(ch, e.extstoreRecaches, prometheus.CounterValue, s, "recache_from_extstore"),
+			)
+			if err != nil {
+				parseError = err
+			}
+		}
+
+		// proxy stats are only included if memcached server is in proxy mode. Take the presence of the
+		// proxy_backend_total key as a signal that they all should be there and do the parsing
+		if _, ok := s["proxy_backend_total"]; ok {
+			err = firstError(
+				e.parseAndNewMetric(ch, e.proxyConnRequests, prometheus.CounterValue, s, "proxy_conn_requests"),
+				e.parseAndNewMetric(ch, e.proxyConnErrors, prometheus.CounterValue, s, "proxy_conn_errors"),
+				e.parseAndNewMetric(ch, e.proxyConnOOM, prometheus.CounterValue, s, "proxy_conn_oom"),
+				e.parseAndNewMetric(ch, e.proxyReqActive, prometheus.GaugeValue, s, "proxy_req_active"),
+				e.parseAndNewMetric(ch, e.proxyConfigReloads, prometheus.CounterValue, s, "proxy_config_reloads"),
+				e.parseAndNewMetric(ch, e.proxyConfigReloadFails, prometheus.CounterValue, s, "proxy_config_reload_fails"),
+				e.parseAndNewMetric(ch, e.proxyConfigCronRuns, prometheus.CounterValue, s, "proxy_config_cron_runs"),
+				e.parseAndNewMetric(ch, e.proxyConfigCronFails, prometheus.CounterValue, s, "proxy_config_cron_fails"),
+				e.parseAndNewMetric(ch, e.proxyBackendTotal, prometheus.GaugeValue, s, "proxy_backend_total"),
+				e.parseAndNewMetric(ch, e.proxyBackendMarkedBad, prometheus.CounterValue, s, "proxy_backend_marked_bad"),
+				e.parseAndNewMetric(ch, e.proxyBackendFailed, prometheus.GaugeValue, s, "proxy_backend_failed"),
+				e.parseAndNewMetric(ch, e.proxyRequestFailedDepth, prometheus.CounterValue, s, "proxy_request_failed_depth"),
+				e.parseAndNewMetric(ch, e.roundRobinFallback, prometheus.CounterValue, s, "round_robin_fallback"),
+				e.parseAndNewMetric(ch, e.unexpectedNapiIDs, prometheus.CounterValue, s, "unexpected_napi_ids"),
 			)
 			if err != nil {
 				parseError = err
@@ -921,6 +1131,13 @@ func (e *Exporter) parseStats(ch chan<- prometheus.Metric, stats map[net.Addr]me
 			e.parseAndNewMetric(ch, e.itemStoreNoMemory, prometheus.CounterValue, s, "store_no_memory"),
 			e.parseAndNewMetric(ch, e.lruCrawlerStarts, prometheus.CounterValue, s, "lru_crawler_starts"),
 			e.parseAndNewMetric(ch, e.directReclaims, prometheus.CounterValue, s, "direct_reclaims"),
+			e.parseAndNewMetric(ch, e.getExpired, prometheus.CounterValue, s, "get_expired"),
+			e.parseAndNewMetric(ch, e.getFlushed, prometheus.CounterValue, s, "get_flushed"),
+			e.parseAndNewMetric(ch, e.evictedActive, prometheus.CounterValue, s, "evicted_active"),
+			e.parseAndNewMetric(ch, e.evictedUnfetched, prometheus.CounterValue, s, "evicted_unfetched"),
+			e.parseAndNewMetric(ch, e.expiredUnfetched, prometheus.CounterValue, s, "expired_unfetched"),
+			e.parseAndNewMetric(ch, e.slabsMoved, prometheus.CounterValue, s, "slabs_moved"),
+			e.parseAndNewMetric(ch, e.slabReassignRunning, prometheus.GaugeValue, s, "slab_reassign_running"),
 			e.parseAndNewMetric(ch, e.lruCrawlerItemsChecked, prometheus.CounterValue, s, "crawler_items_checked"),
 			e.parseAndNewMetric(ch, e.lruCrawlerReclaimed, prometheus.CounterValue, s, "crawler_reclaimed"),
 			e.parseAndNewMetric(ch, e.lruCrawlerMovesToCold, prometheus.CounterValue, s, "moves_to_cold"),
@@ -933,78 +1150,93 @@ func (e *Exporter) parseStats(ch chan<- prometheus.Metric, stats map[net.Addr]me
 			parseError = err
 		}
 
-		for slab, u := range t.Items {
-			slab := strconv.Itoa(slab)
-			err := firstError(
-				e.parseAndNewMetric(ch, e.itemsNumber, prometheus.GaugeValue, u, "number", slab),
-				e.parseAndNewMetric(ch, e.itemsAge, prometheus.GaugeValue, u, "age", slab),
-				e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_hot", slab, "hot"),
-				e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_warm", slab, "warm"),
-				e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_cold", slab, "cold"),
-				e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_temp", slab, "temporary"),
-			)
-			if err != nil {
-				parseError = err
-			}
-			for m, d := range itemsCounterMetrics {
-				if _, ok := u[m]; !ok {
-					continue
-				}
-				if err := e.parseAndNewMetric(ch, d, prometheus.CounterValue, u, m, slab); err != nil {
+		if e.enableSlab {
+			for slab, u := range t.Items {
+				slab := strconv.Itoa(slab)
+				err := firstError(
+					e.parseAndNewMetric(ch, e.itemsNumber, prometheus.GaugeValue, u, "number", slab),
+					e.parseAndNewMetric(ch, e.itemsAge, prometheus.GaugeValue, u, "age", slab),
+					e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_hot", slab, "hot"),
+					e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_warm", slab, "warm"),
+					e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_cold", slab, "cold"),
+					e.parseAndNewMetric(ch, e.itemsLruHits, prometheus.CounterValue, u, "hits_to_temp", slab, "temporary"),
+				)
+				if err != nil {
 					parseError = err
 				}
-			}
-			for m, d := range itemsGaugeMetrics {
-				if _, ok := u[m]; !ok {
-					continue
+				for m, d := range itemsCounterMetrics {
+					if _, ok := u[m]; !ok {
+						continue
+					}
+					if err := e.parseAndNewMetric(ch, d, prometheus.CounterValue, u, m, slab); err != nil {
+						parseError = err
+					}
 				}
-				if err := e.parseAndNewMetric(ch, d, prometheus.GaugeValue, u, m, slab); err != nil {
-					parseError = err
+				for m, d := range itemsGaugeMetrics {
+					if _, ok := u[m]; !ok {
+						continue
+					}
+					if err := e.parseAndNewMetric(ch, d, prometheus.GaugeValue, u, m, slab); err != nil {
+						parseError = err
+					}
 				}
 			}
 		}
 
-		for slab, v := range t.Slabs {
-			slab := strconv.Itoa(slab)
-
-			for _, op := range []string{"get", "delete", "incr", "decr", "cas", "touch"} {
-				if err := e.parseAndNewMetric(ch, e.slabsCommands, prometheus.CounterValue, v, op+"_hits", slab, op, "hit"); err != nil {
-					parseError = err
-				}
-			}
-			if err := e.parseAndNewMetric(ch, e.slabsCommands, prometheus.CounterValue, v, "cas_badval", slab, "cas", "badval"); err != nil {
-				parseError = err
-			}
-
-			slabSetCmd, err := parse(v, "cmd_set", e.logger)
-			if err == nil {
-				if slabCas, slabCasErr := sum(v, "cas_hits", "cas_badval"); slabCasErr == nil {
-					ch <- prometheus.MustNewConstMetric(e.slabsCommands, prometheus.CounterValue, slabSetCmd-slabCas, slab, "set", "hit")
-				} else {
-					e.logger.Error("Failed to parse cas", "err", slabCasErr)
-					parseError = slabCasErr
-				}
-			} else {
-				e.logger.Error("Failed to parse set", "err", err)
-				parseError = err
-			}
-
-			err = firstError(
-				e.parseAndNewMetric(ch, e.slabsChunkSize, prometheus.GaugeValue, v, "chunk_size", slab),
-				e.parseAndNewMetric(ch, e.slabsChunksPerPage, prometheus.GaugeValue, v, "chunks_per_page", slab),
-				e.parseAndNewMetric(ch, e.slabsCurrentPages, prometheus.GaugeValue, v, "total_pages", slab),
-				e.parseAndNewMetric(ch, e.slabsCurrentChunks, prometheus.GaugeValue, v, "total_chunks", slab),
-				e.parseAndNewMetric(ch, e.slabsChunksUsed, prometheus.GaugeValue, v, "used_chunks", slab),
-				e.parseAndNewMetric(ch, e.slabsChunksFree, prometheus.GaugeValue, v, "free_chunks", slab),
-				e.parseAndNewMetric(ch, e.slabsChunksFreeEnd, prometheus.GaugeValue, v, "free_chunks_end", slab),
-				e.parseAndNewMetric(ch, e.slabsMemRequested, prometheus.GaugeValue, v, "mem_requested", slab),
-			)
-			if err != nil {
+		if e.enableSlab {
+			if err := e.collectSlabMetrics(ch, t.Slabs); err != nil {
 				parseError = err
 			}
 		}
 	}
 
+	return parseError
+}
+
+// collectSlabMetrics emits the per-slab-class metrics for a single memcached
+// instance. These are high cardinality, so they are only collected when the
+// slab collector is enabled.
+func (e *Exporter) collectSlabMetrics(ch chan<- prometheus.Metric, slabs map[int]map[string]string) error {
+	var parseError error
+	for slab, v := range slabs {
+		slab := strconv.Itoa(slab)
+
+		for _, op := range []string{"get", "delete", "incr", "decr", "cas", "touch"} {
+			if err := e.parseAndNewMetric(ch, e.slabsCommands, prometheus.CounterValue, v, op+"_hits", slab, op, "hit"); err != nil {
+				parseError = err
+			}
+		}
+		if err := e.parseAndNewMetric(ch, e.slabsCommands, prometheus.CounterValue, v, "cas_badval", slab, "cas", "badval"); err != nil {
+			parseError = err
+		}
+
+		slabSetCmd, err := parse(v, "cmd_set", e.logger)
+		if err == nil {
+			if slabCas, slabCasErr := sum(v, "cas_hits", "cas_badval"); slabCasErr == nil {
+				ch <- prometheus.MustNewConstMetric(e.slabsCommands, prometheus.CounterValue, slabSetCmd-slabCas, slab, "set", "hit")
+			} else {
+				e.logger.Error("Failed to parse cas", "err", slabCasErr)
+				parseError = slabCasErr
+			}
+		} else {
+			e.logger.Error("Failed to parse set", "err", err)
+			parseError = err
+		}
+
+		err = firstError(
+			e.parseAndNewMetric(ch, e.slabsChunkSize, prometheus.GaugeValue, v, "chunk_size", slab),
+			e.parseAndNewMetric(ch, e.slabsChunksPerPage, prometheus.GaugeValue, v, "chunks_per_page", slab),
+			e.parseAndNewMetric(ch, e.slabsCurrentPages, prometheus.GaugeValue, v, "total_pages", slab),
+			e.parseAndNewMetric(ch, e.slabsCurrentChunks, prometheus.GaugeValue, v, "total_chunks", slab),
+			e.parseAndNewMetric(ch, e.slabsChunksUsed, prometheus.GaugeValue, v, "used_chunks", slab),
+			e.parseAndNewMetric(ch, e.slabsChunksFree, prometheus.GaugeValue, v, "free_chunks", slab),
+			e.parseAndNewMetric(ch, e.slabsChunksFreeEnd, prometheus.GaugeValue, v, "free_chunks_end", slab),
+			e.parseAndNewMetric(ch, e.slabsMemRequested, prometheus.GaugeValue, v, "mem_requested", slab),
+		)
+		if err != nil {
+			parseError = err
+		}
+	}
 	return parseError
 }
 

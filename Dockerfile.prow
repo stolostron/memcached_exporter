@@ -10,6 +10,9 @@ RUN make -f Makefile.dynamic common-build
 
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
 
+# Makefile.common requires every Dockerfile to declare a unique image variant.
+LABEL io.prometheus.image.variant="prow"
+
 COPY --from=builder /workspace/memcached_exporter /bin/memcached_exporter
 
 USER       nobody

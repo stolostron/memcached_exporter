@@ -215,7 +215,9 @@ func TestAcceptanceSingleInstance(t *testing.T) {
 
 	cancel()
 
-	<-errc
+	if err := <-errc; err != nil {
+		t.Errorf("exporter exited with error: %v", err)
+	}
 }
 
 func TestAcceptanceScrapper(t *testing.T) {
@@ -353,5 +355,7 @@ func TestAcceptanceScrapper(t *testing.T) {
 
 	cancel()
 
-	<-errc
+	if err := <-errc; err != nil {
+		t.Errorf("exporter exited with error: %v", err)
+	}
 }
