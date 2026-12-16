@@ -1,15 +1,15 @@
 # Copyright Contributors to the Open Cluster Management project
 # Licensed under the Apache License 2.0
 
-FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.26-rhel9 AS builder
+FROM registry.redhat.io/openshift/golang-builder:golang-builder-v1.27-rhel9 AS builder
 
 WORKDIR /workspace
 COPY . .
 
 # build promu
-RUN cd promu && CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime go build -mod=mod -o /cachi2/output/deps/gomod/bin/promu
+RUN cd promu && GOFIPS140=v1.26.0 go build -mod=mod -o /cachi2/output/deps/gomod/bin/promu
 
-RUN CGO_ENABLED=1 GOEXPERIMENT=strictfipsruntime make -f Makefile.dynamic common-build
+RUN GOFIPS140=v1.26.0 make -f Makefile.dynamic common-build
 
 FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
 
